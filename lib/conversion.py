@@ -8,7 +8,7 @@ from calibre import sanitize_file_name  # type: ignore
 from calibre.gui2 import Dispatcher  # type: ignore
 from calibre.constants import DEBUG, __version__  # type: ignore
 from calibre.utils.localization import _  # type: ignore
-from calibre.utils.logging import Stream  # type: ignore
+from calibre.utils.logging import Log, Stream  # type: ignore
 from calibre.ebooks.conversion.plumber import (  # type: ignore
     Plumber, CompositeProgressReporter)
 from calibre.ptempfile import PersistentTemporaryFile  # type: ignore
@@ -154,17 +154,23 @@ extra_formats: dict[str, dict[str, Callable]] = {
 
 
 def extract_item(input_path, input_format, encoding, callback=None):
-    if callback is not None:
-        log.outputs = [Stream(PrepareStream(callback))]
     handler = extra_formats.get(input_format)
-    extractor = extract_book if handler is None else handler['extractor']
-    return extractor(input_path, encoding)
+    if handler is not None:
+        return handler['extractor'](input_path, encoding)
+
+    extraction_log = log
+    if callback is not None:
+        extraction_log = Log(level=log.filter_level)
+        extraction_log.outputs = [Stream(PrepareStream(callback))]
+    return extract_book(input_path, encoding, extraction_log)
 
 
-def extract_book(input_path, encoding):
+def extract_book(input_path, encoding, extraction_log=None):
     elements = []
     output_path = os.path.join(gettempdir(), 'temp.epub')
-    plumber = Plumber(input_path, output_path, log=log)
+    plumber = Plumber(
+        input_path, output_path,
+        log=log if extraction_log is None else extraction_log)
 
     def convert(self, oeb, output_path, input_plugin, opts, log):
         # for item in oeb.manifest.items:
