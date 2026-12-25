@@ -1080,6 +1080,76 @@ class TestExtraction(unittest.TestCase):
         self.assertEqual('p', elements[-1].get_name())
         self.assertFalse(elements[-1].ignored)
 
+    def test_body_text_between_elements(self):
+        self.page_1.data = etree.XML(
+            '<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+            'Start<p>One <strong>word</strong></p> Middle '
+            '<pre>Code</pre>End</body></html>')
+        self.extraction.pages = [self.page_1]
+        before = etree.tostring(self.page_1.data)
+        for _ in range(2):
+            items = list(self.extraction.get_elements())
+            self.assertEqual(
+                ['Start', 'One word', 'Middle', 'Code', 'End'],
+                [item.get_text() for item in items])
+            self.assertEqual([False, False, False, True, False],
+                             [item.ignored for item in items])
+        self.assertEqual(before, etree.tostring(self.page_1.data))
+
+    def test_body_text_translation(self):
+        for position, expected in (
+                ('only', ' A B C '),
+                ('below', ' Start A OneB End C ')):
+            with self.subTest(position=position):
+                self.page_1.data = etree.XML(
+                    '<html xmlns="http://www.w3.org/1999/xhtml">'
+                    '<body> Start <p>One</p> End </body></html>')
+                self.extraction.pages = [self.page_1]
+                handler = ElementHandler((), '', position)
+                handler.prepare_original(self.extraction.get_elements())
+                handler.add_translations([
+                    Mock(original='Start', translation='A'),
+                    Mock(original='One', translation='B'),
+                    Mock(original='End', translation='C')])
+                body = self.page_1.data.find('x:body', namespaces=ns)
+                self.assertEqual(expected, ''.join(body.itertext()))
+
+    def test_merged_body_text_preserves_order(self):
+        body = etree.XML(
+            '<body xmlns="http://www.w3.org/1999/xhtml">'
+            'One<p>Two</p>Three</body>')
+        items = self.extraction.extract_elements('p1', body, [])
+        handler = ElementHandlerMerge(Base.placeholder, Base.separator, 'only')
+        handler.set_merge_length(100)
+        originals = handler.prepare_original(items)
+        self.assertEqual('One\n\nTwo\n\nThree\n\n', originals[0][3])
+        handler.add_translations([Mock(
+            original=originals[0][3], translation='A\n\nB\n\nC')])
+        self.assertEqual('ABC', ''.join(body.itertext()))
+
+    def test_body_text_after_svg(self):
+        body = etree.XML(
+            '<body xmlns="http://www.w3.org/1999/xhtml">'
+            '<svg xmlns="http://www.w3.org/2000/svg"/>Caption</body>')
+        items = self.extraction.extract_elements('p1', body, [])
+        handler = ElementHandler((), '', 'only')
+        handler.prepare_original(items)
+        handler.add_translations([
+            Mock(original='Caption', translation='Title')])
+        self.assertEqual('{%s}span' % ns['x'], body[1].tag)
+        self.assertEqual('Title', body[1].text)
+
+    def test_untranslated_body_tail_stays_after_link(self):
+        body = etree.XML(
+            '<body xmlns="http://www.w3.org/1999/xhtml">'
+            '<a href="next">Next</a> page</body>')
+        items = self.extraction.extract_elements('p1', body, [])
+        handler = ElementHandler((), '', 'only')
+        handler.prepare_original(items)
+        handler.add_translations([Mock(original='Next', translation='Go')])
+        self.assertEqual('Go page', ''.join(body.itertext()))
+        self.assertEqual('next', body[0].get('href'))
+
     def test_extract_elements_root_without_elements(self):
         xhtml = etree.XML(b"""<?xml version="1.0" encoding="utf-8"?>
 <!DOCTYPE html>

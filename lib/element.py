@@ -269,7 +269,15 @@ class PageElement(Element):
         return new_element
 
     def add_translation(self, translation=None):
-        # self.element.tail = None  # Make sure the element has no tail
+        # An untranslated body tail must stay after the whole translated
+        # block, even when the original element is replaced or moved.
+        if (translation is not None or self.position in ('left', 'right')) \
+                and trim(self.element.tail or '') \
+                and self.element.getparent() is not None \
+                and self.element.getparent().tag == '{%s}body' % ns['x']:
+            span = etree.Element('{%s}span' % ns['x'])
+            span.text, self.element.tail = self.element.tail, None
+            self.element.addnext(span)
         if self.original_color is not None:
             for element in self.element.iter():
                 if element.text is not None or len(list(element)) > 0:
@@ -494,6 +502,36 @@ class PageElement(Element):
         return table
 
 
+class BodyText(PageElement):
+    """Text directly inside body, before or between its child elements."""
+
+    def __init__(self, page_id, owner, attribute):
+        self.owner = owner
+        self.attribute = attribute
+        span = etree.Element('{%s}span' % ns['x'], nsmap={None: ns['x']})
+        span.text = getattr(owner, attribute)
+        super().__init__(span, page_id)
+
+    def add_translation(self, translation=None):
+        if translation is None:
+            return
+        # Render off-tree so that extraction alone never changes the book.
+        container = etree.Element('div')
+        container.append(self.element)
+        text = self.element.text
+        self.element.text = text.strip()
+        super().add_translation(translation)
+        first, last = container[0], container[-1]
+        first.text = text[:len(text) - len(text.lstrip())] + (first.text or '')
+        last.tail = text[len(text.rstrip()):]
+        setattr(self.owner, self.attribute, None)
+        if self.attribute == 'text':
+            self.owner[:0] = list(container)
+        else:
+            for node in reversed(container):
+                self.owner.addnext(node)
+
+
 class Extraction:
     # List the necessary non-inline-level elements according to the HTML spec:
     # https://html.spec.whatwg.org/multipage/rendering.html#non-replaced-elements
@@ -585,13 +623,29 @@ class Extraction:
                 return True
         return False
 
+    def _children(self, page_id, root):
+        # Keep the existing fallback for a body containing only text.
+        if root.tag != '{%s}body' % ns['x'] or not len(root):
+            yield from root.findall('./*')
+            return
+        if trim(root.text or ''):
+            yield BodyText(page_id, root, 'text')
+        for child in root:
+            if isinstance(child.tag, str):
+                yield child
+            if trim(child.tail or ''):
+                yield BodyText(page_id, child, 'tail')
+
     def extract_elements(self, page_id, root, elements=[]):
         """If the root matches the pattern, return an empty list; otherwise,
         just break the recursion without doing anything.
         """
         if self.need_ignore(root):
             return []
-        for element in root.findall('./*'):
+        for element in self._children(page_id, root):
+            if isinstance(element, BodyText):
+                elements.append(element)
+                continue
             if self.need_ignore(element):
                 elements.append(PageElement(element, page_id, True))
                 continue
@@ -727,7 +781,11 @@ class ElementHandler:
 
     def add_translations(self, paragraphs):
         translations = self.prepare_translation(paragraphs)
-        for eid, element in self.elements.copy().items():
+        # Write loose text first: replacing its preceding sibling can move
+        # the tail to a different node or remove its owner entirely.
+        items = sorted(self.elements.items(),
+                       key=lambda pair: not isinstance(pair[1], BodyText))
+        for eid, element in items:
             if element.ignored:
                 element.add_translation()
                 continue
