@@ -103,12 +103,31 @@ class ChatgptTranslate(GenAI):
         body.update({self.sampling: sampling_value})
         return json.dumps(body)
 
+    @staticmethod
+    def _get_error_message(data):
+        if not isinstance(data, dict):
+            return None
+        error = data.get('error')
+        if not error:
+            return None
+        if isinstance(error, dict):
+            message = error.get('message') or json.dumps(error)
+            code = error.get('code')
+            return '%s (code: %s)' % (message, code) \
+                if code is not None else message
+        return str(error)
+
     def get_result(self, response):
         if self.stream:
             return self._parse_stream(response)
         # Parse JSON response with robust schema handling
         try:
             data = json.loads(response)
+            error = self._get_error_message(data)
+            if error is not None:
+                raise Exception(
+                    _('Translation engine returned an error: {}')
+                    .format(error))
             # Handle different response schemas
             if 'choices' in data and len(data['choices']) > 0:
                 choice = data['choices'][0]
@@ -156,6 +175,11 @@ class ChatgptTranslate(GenAI):
                     break
                 try:
                     data = json.loads(chunk)
+                    error = self._get_error_message(data)
+                    if error is not None:
+                        raise Exception(
+                            _('Translation engine returned an error: {}')
+                            .format(error))
                     # Handle different streaming response schemas
                     if 'choices' in data and len(data['choices']) > 0:
                         choice = data['choices'][0]

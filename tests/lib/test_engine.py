@@ -12,11 +12,13 @@ from mechanize._response import (  # type: ignore
     closeable_response as mechanize_response)
 
 from ...lib.cache import Paragraph
+from ...engines import builtin_engines
 from ...engines.base import Base
 from ...lib.exception import UnexpectedResult, UnsupportedModel
 from ...engines.genai import GenAI
 from ...engines.deepl import DeeplTranslate
 from ...engines.openai import ChatgptTranslate, ChatgptBatchTranslate
+from ...engines.openrouter import OpenRouterTranslate
 from ...engines.microsoft import AzureChatgptTranslate
 from ...engines.anthropic import ClaudeTranslate
 from ...engines.google import GeminiTranslate
@@ -597,6 +599,161 @@ class TestChatgptTranslate(unittest.TestCase):
         result = self.translator.translate('Hello World!')
 
         self.assertEqual('你好世界！', result)
+
+
+class TestOpenRouterTranslate(unittest.TestCase):
+    def setUp(self):
+        OpenRouterTranslate.set_config({'api_keys': ['a']})
+        OpenRouterTranslate.lang_codes = {
+            'source': {'English': 'EN'}, 'target': {'Chinese': 'ZH'}}
+        OpenRouterTranslate.models = []
+
+        self.translator = OpenRouterTranslate()
+        self.translator.set_source_lang('English')
+        self.translator.set_target_lang('Chinese')
+
+    def test_created_engine(self):
+        self.assertIsInstance(self.translator, Base)
+        self.assertIsInstance(self.translator, GenAI)
+        self.assertIsInstance(self.translator, ChatgptTranslate)
+
+    def test_builtin_engine(self):
+        self.assertIn(OpenRouterTranslate, builtin_engines)
+
+    def test_defaults(self):
+        self.assertEqual('OpenRouter', OpenRouterTranslate.name)
+        self.assertEqual('OpenRouter', OpenRouterTranslate.alias)
+        self.assertEqual(
+            'https://openrouter.ai/api/v1/chat/completions',
+            self.translator.endpoint)
+        self.assertEqual('openai/gpt-4o-mini', self.translator.model)
+        self.assertEqual(1, self.translator.concurrency_limit)
+        self.assertEqual(1.0, self.translator.request_interval)
+
+    def test_get_headers(self):
+        headers = self.translator.get_headers()
+        self.assertEqual('application/json', headers['Content-Type'])
+        self.assertEqual('Bearer a', headers['Authorization'])
+        self.assertRegex(headers['User-Agent'], r'^Ebook-Translator/')
+        self.assertEqual('Ebook Translator', headers['X-Title'])
+        self.assertEqual(
+            'https://github.com/bookfere/Ebook-Translator-Calibre-Plugin',
+            headers['HTTP-Referer'])
+
+    def test_get_models_endpoint(self):
+        self.assertEqual(
+            'https://openrouter.ai/api/v1/models',
+            self.translator._get_models_endpoint())
+        self.translator.endpoint = \
+            'https://proxy.example/openrouter/api/v1/chat/completions'
+        self.assertEqual(
+            'https://proxy.example/openrouter/api/v1/models',
+            self.translator._get_models_endpoint())
+        self.translator.endpoint = 'https://proxy.example/openrouter/api/v1'
+        self.assertEqual(
+            'https://proxy.example/openrouter/api/v1/models',
+            self.translator._get_models_endpoint())
+        self.translator.endpoint = 'https://proxy.example/openrouter/api/v1/'
+        self.assertEqual(
+            'https://proxy.example/openrouter/api/v1/models',
+            self.translator._get_models_endpoint())
+
+    @patch(module_name + '.openrouter.request')
+    def test_get_models(self, mock_request):
+        mock_request.return_value = json.dumps({'data': [
+            {'id': 'openai/gpt-4o-mini',
+             'architecture': {'output_modalities': ['text']}},
+            {'id': 'google/gemini-image',
+             'architecture': {'output_modalities': ['image']}},
+            {'id': 'legacy/model'},
+            {'id': 'anthropic/claude-haiku-4.5',
+             'architecture': {'output_modalities': ['text']}},
+            {'architecture': {'output_modalities': ['text']}},
+            'invalid',
+        ]})
+        self.assertEqual(
+            ['anthropic/claude-haiku-4.5', 'legacy/model',
+             'openai/gpt-4o-mini'],
+            self.translator.get_models())
+        mock_request.assert_called_once_with(
+            'https://openrouter.ai/api/v1/models',
+            headers=self.translator.get_headers(),
+            proxy_uri=self.translator.proxy_uri)
+
+    @patch(module_name + '.openrouter.request')
+    def test_get_models_with_invalid_response(self, mock_request):
+        mock_request.return_value = '<not json>'
+        with self.assertRaisesRegex(
+                Exception, 'Can not parse returned response'):
+            self.translator.get_models()
+
+    def test_get_body(self):
+        body = json.loads(self.translator.get_body('test content'))
+        self.assertEqual('openai/gpt-4o-mini', body['model'])
+        self.assertEqual('test content', body['messages'][1]['content'])
+        self.assertIn('English', body['messages'][0]['content'])
+        self.assertIn('Chinese', body['messages'][0]['content'])
+        self.assertTrue(body['stream'])
+        self.assertEqual(1.0, body['temperature'])
+
+    @patch(module_name + '.openai.EbookTranslator')
+    @patch(module_name + '.base.request')
+    def test_translate_stream(self, mock_request, mock_et):
+        mock_et.__version__ = '1.0.0'
+        mock_response = Mock()
+        mock_response.readline.side_effect = [
+            b': OPENROUTER PROCESSING\n',
+            b'\n',
+            b'data: {"choices":[{"delta":{"content":"\xe4\xbd\xa0"}}]}\n',
+            b'data: {"choices":[{"delta":{"content":"\xe5\xa5\xbd"}}]}\n',
+            b'data: {"choices":[],"usage":{"prompt_tokens":1,'
+            b'"completion_tokens":2}}\n',
+            b'data: [DONE]\n',
+        ]
+        mock_request.return_value = mock_response
+        result = self.translator.translate('Hello World!')
+
+        self.assertIsInstance(result, GeneratorType)
+        self.assertEqual('你好', ''.join(result))
+        mock_request.assert_called_once_with(
+            url='https://openrouter.ai/api/v1/chat/completions',
+            data=self.translator.get_body('Hello World!'),
+            headers={
+                'Content-Type': 'application/json',
+                'Authorization': 'Bearer a',
+                'User-Agent': 'Ebook-Translator/1.0.0',
+                'HTTP-Referer': 'https://github.com/bookfere/'
+                                'Ebook-Translator-Calibre-Plugin',
+                'X-Title': 'Ebook Translator',
+            },
+            method='POST', timeout=60.0, proxy_uri=None, raw_object=True)
+
+    @patch(module_name + '.base.request')
+    def test_translate(self, mock_request):
+        mock_request.return_value = \
+            '{"choices": [{"message": {"content": "你好世界！"}}]}'
+        self.translator.stream = False
+        self.assertEqual('你好世界！', self.translator.translate('Hello World!'))
+
+    @patch(module_name + '.base.request')
+    def test_translate_with_error_response(self, mock_request):
+        mock_request.return_value = \
+            '{"error": {"code": 402, "message": "Insufficient credits"}}'
+        self.translator.stream = False
+        with self.assertRaisesRegex(Exception, 'Insufficient credits'):
+            self.translator.translate('Hello World!')
+
+    def test_parse_stream_with_error_chunk(self):
+        response = stream_response([
+            b'data: {"choices":[{"delta":{"content":"\xe4\xbd\xa0"}}]}\n',
+            b'data: {"error":{"code":429,"message":"Rate limit exceeded"}}\n',
+        ])
+        result = self.translator._parse_stream(response)
+
+        self.assertEqual('你', next(result))
+        with self.assertRaisesRegex(
+                Exception, r'Rate limit exceeded \(code: 429\)'):
+            next(result)
 
 
 class TestChatgptBatchTranslate(unittest.TestCase):
